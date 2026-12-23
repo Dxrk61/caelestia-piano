@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# Salamander Grand Piano über sfizz, gespielt per USB-MIDI (jedes E-Piano oder MIDI-Keyboard).
+# Aufruf: piano [start|stop|toggle|status]
+#         piano volume [N|+N|-N]     Lautstärke
+#         piano sound [NAME|next]    Klang wählen (ohne Name: Liste)
+#         piano hall [0-100]         Hall
+#         piano window               Fenster mit allen Einstellungen
+#         piano download [NAME]      weitere Klänge herunterladen (je ca. 800 MB, ohne Name alle vier)
+# "piano watch" läuft als Dienst (piano-watch.service): startet den Klang, sobald
+# das Piano eingeschaltet wird, und beendet ihn beim Ausschalten.
+set -u
+UNIT=salamander-piano
+VOLUNIT=salamander-piano-volume   # eigener Kanal „Piano“ im Lautstärkemixer
+# Eigene Einstellungen, z. B. MIDI='Digital Piano.*MIDI 1' oder QUANTUM=256
+CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/piano/config
+MIDI=      # Regex für den MIDI-Port (leer: erstes MIDI-Gerät)
+QUANTUM=128   # kleiner = weniger Verzögerung, größer = weniger Knackser
+# shellcheck source=/dev/null
+[ -f "$CONFIG" ] && . "$CONFIG"
+QUANTUM=${PIANO_QUANTUM:-$QUANTUM}
+PIANOS=$HOME/.local/share/pianos
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/piano
+
+# Name | Beschreibung | Verstärkung in dB (gleicht die Lautstärken an) | Prüfsumme (leer: Paket) | SFZ-Datei
+# accurate bis noct sind überarbeitete Fassungen derselben Aufnahmen: https://www.ir.isas.jaxa.jp/~cyamauch/AccurateSalamander/
+SOUNDS='salamander|Salamander (Original)|26||/usr/share/sounds/SalamanderGrandPiano-SFZ+FLAC-V3+20200602/SalamanderGrandPianoRetuned-V3+20200602.sfz
+accurate|Accurate: hell und klar|24|a2f54fe80a6c684f7727f47ce07892a7|accurate/sfz_live/Accurate-SalamanderGrandPiano_flat.Recommended.sfz
+twilight|Twilight: leise Töne etwas weicher|24|a9448f3039836ccea3dcc1a576e8fa47|twilight/sfz_live/Twilight-SalamanderGrandPiano_treble0.5db.Recommended.sfz
+moonlight|Moonlight: weich, bei hartem Anschlag kräftig|24|3baa44732cec1d17912b324234fc8e0a|moonlight/sfz_live/Moonlight-SalamanderGrandPiano_treble1.0db.Recommended.sfz
+noct|Noct: am sanftesten|23|8932f962980124928adac4ddf46920da|noct/sfz_live/Noct-SalamanderGrandPiano_treble2.0db.Recommended.sfz'
+ARCHIVE=https://archive.org/download/httpswww.ir.isas.jaxa.jpcyamauchaccuratesalamander
+
+say() { echo "$1"; [ -t 1 ] || [ -n "${PIANO_QUIET:-}" ] || notify-send -a Piano "Piano" "$1" 2>/dev/null || true; }
+running() { systemctl --user is-active --quiet "$UNIT"; }
+# MIDI-Eingänge vom Piano. „Midi Through“ ist nur ein virtueller Anschluss von ALSA.
+midi_ports() { grep '^Midi-Bridge:' | grep -v 'Midi Through' | grep -E -- "${MIDI:-.}"; }
+connected() { pw-link -o | midi_ports >/dev/null; }
+linked() { pw-link -l | grep -A1 '^salamander:input' | grep -q 'Midi-Bridge:'; }
+# Einzeln stoppen: Fehlt eine der Units, würde systemctl sonst beide überspringen.
+halt() {
+  local _
+  for _ in "$VOLUNIT" "$UNIT"; do systemctl --user stop "$_" 2>/dev/null; done
+  # PipeWire räumt die alten Anschlüsse verzögert ab; ein sofortiger Neustart fände sonst noch sie.
+  for _ in $(seq 30); do
+    pw-link -io | grep -qE '^(salamander|piano-volume|piano-output):' || return 0
+    sleep 0.1
+  done
+}
+
+get() { cat "$STATE/$1" 2>/dev/null || echo "$2"; }
+put() { mkdir -p "$STATE" && echo "$2" >"$STATE/$1"; }
+path() { case $1 in /*) echo "$1" ;; *) echo "$PIANOS/$1" ;; esac; }
+entry() { grep -m1 "^$1|" <<<"$SOUNDS"; }
+installed() { local n t g md5 f; while IFS='|' read -r n t g md5 f; do [ -f "$(path "$f")" ] && echo "$n|$t"; done <<<"$SOUNDS"; }
+
+# Schreibt eine kleine SFZ-Datei um das Original: Verstärkung und Hall. Der Limiter von sfizz taugt nicht
+# (er drückt alles auf denselben Pegel), das übernimmt die Filterkette in start().
+# Sie liegt neben dem Original, weil sfizz Pfade relativ zu ihr auflöst (bei /usr/share: absolute Pfade).
+wrap() {
+  local n t g md5 f out hall
+  IFS='|' read -r n t g md5 f <<<"$(entry "$1")"
+  f=$(path "$f"); [ -f "$f" ] || return 1
+  g=${PIANO_GAIN:-$g}; hall=$(get hall 10)
+  if [ -w "$(dirname "$f")" ]; then out=$(dirname "$f")/.piano-$n.sfz; else out=${XDG_RUNTIME_DIR:-/tmp}/piano-$n.sfz; fi
+  {
+    if [ -w "$(dirname "$f")" ]; then echo "#include \"$(basename "$f")\""
+    else printf '<control> default_path=%s/\n#include "%s"\n' "$(dirname "$f")" "$f"; fi
+    echo "<effect> type=gain bus=main gain=$g"
+    # Ohne reverb_input bleibt der Hall in sfizz stumm.
+    [ "$hall" = 0 ] || echo "<effect> type=fverb bus=main reverb_type=mid_hall reverb_input=100 reverb_dry=100 reverb_wet=$hall reverb_size=60 reverb_tone=80 reverb_damp=20 reverb_predelay=0.01"
+  } >"$out" && echo "$out"
+}
+
+start() {
+  halt
+  local name wrap
+  name=$(get sound salamander)
+  if ! wrap=$(wrap "$name"); then
+    name=$(installed | head -n1 | cut -d'|' -f1)
+    [ -n "$name" ] && wrap=$(wrap "$name") || { say "Keine Klavier-Samples gefunden (piano download moonlight)."; exit 1; }
+    put sound "$name"
+  fi
+  local midi
+  midi=$(pw-link -o | midi_ports | head -n1)
+  [ -n "$midi" ] || { say "Piano nicht gefunden. Ist es eingeschaltet und per USB verbunden?"; exit 1; }
+  # sfizz_jack liest Befehle von stdin, deshalb bleibt stdin offen.
+  systemd-run --user --quiet --collect --unit="$UNIT" \
+    --setenv=PIPEWIRE_LATENCY="$QUANTUM/48000" \
+    bash -c 'exec pw-jack sfizz_jack --client_name=salamander --num_voices=128 "$1" < <(exec sleep infinity)' _ "$wrap" || exit 1
+  # JACK-Programme haben im Mixer keinen Regler. Deshalb läuft der Klang durch eine PipeWire-Filterkette:
+  # Sie erscheint als App „Piano“, folgt automatisch dem Standard-Audioausgang und enthält den Limiter,
+  # der die starke Verstärkung (SOUNDS) ohne Übersteuern erlaubt.
+  # media.class=Audio/Internal versteckt den Eingang, sonst zeigt der Mixer einen zweiten Regler.
+  local conf="${XDG_RUNTIME_DIR:-/tmp}/piano-volume.conf"
+  cat >"$conf" <<CONF || exit 1
+context.properties = { log.level = 2 }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+context.modules = [
+  { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+  { name = libpipewire-module-protocol-native }
+  { name = libpipewire-module-client-node }
+  { name = libpipewire-module-adapter }
+  { name = libpipewire-module-filter-chain
+    args = {
+      node.name = piano-volume
+      audio.channels = 2
+      audio.position = [ FL FR ]
+      filter.graph = { nodes = [ {
+        type = ladspa
+        name = limiter
+        plugin = "/usr/lib/ladspa/lsp-plugins-ladspa.so"
+        label = "http://lsp-plug.in/plugins/ladspa/limiter_stereo"
+        control = {
+          "Threshold (G)" = 0.944
+          "Gain boost" = 0
+          "Automatic level regulation" = 0
+          "Lookahead (ms)" = 1.5
+          "Attack time (ms)" = 1.5
+          "Release time (ms)" = 20
+        }
+      } ] }
+      capture.props = { node.name = piano-volume media.class = Audio/Internal node.autoconnect = false node.latency = $QUANTUM/48000 }
+      playback.props = { node.name = piano-output node.description = Piano media.name = Klavier application.name = Piano media.class = Stream/Output/Audio node.latency = $QUANTUM/48000 }
+    }
+  }
+]
+CONF
+  systemd-run --user --quiet --collect --unit="$VOLUNIT" -p BindsTo="$UNIT.service" -p After="$UNIT.service" \
+    pipewire -c "$conf" || exit 1
+  local ports
+  for _ in $(seq 100); do
+    ports=$(pw-link -i)
+    grep -q '^salamander:' <<<"$ports" && grep -q '^piano-volume:input_FR' <<<"$ports" && break
+    sleep 0.2
+  done
+  local in outs
+  in=$(pw-link -i | grep -m1 '^salamander:')
+  mapfile -t outs < <(pw-link -o | grep '^salamander:')
+  if [ -z "$in" ] || [ "${#outs[@]}" -lt 2 ]; then
+    say "sfizz ist nicht gestartet. Details: journalctl --user -u $UNIT"; exit 1
+  fi
+  if pw-link "$midi" "$in" && pw-link "${outs[0]}" piano-volume:input_FL && pw-link "${outs[1]}" piano-volume:input_FR; then
+    say "$(entry "$name" | cut -d'|' -f2) läuft."
+  else
+    say "Verbinden fehlgeschlagen."; exit 1
+  fi
+}
+stop() { halt; say "Piano beendet."; }
+
+# Ohne Wert: Lautstärke anzeigen. Mit Wert: 70, +5 oder -5 (Prozent). Schritte enden bei 100, direkt geht bis 150.
+volume() {
+  local id v=${1:-}
+  # Schnelles Drehen am Regler startet viele Aufrufe: nacheinander abarbeiten.
+  exec 9>"${XDG_RUNTIME_DIR:-/tmp}/piano-volume.lock"; flock -w 2 9 || exit 1
+  id=$(LC_ALL=C pactl list sink-inputs | awk '/^Sink Input #/{i=substr($3,2)} /application.name = "Piano"/{print i; exit}')
+  [ -n "$id" ] || { say "Das Piano läuft gerade nicht."; exit 1; }
+  now() { LC_ALL=C pactl list sink-inputs | awk -v id="#$id" '/^Sink Input #/{f=($3==id)} f&&/Volume:/{print $5; exit}'; }
+  if [ -n "$v" ]; then
+    [[ $v =~ ^([+-]?)([0-9]{1,3})%?$ ]] || { echo "Aufruf: piano volume [N|+N|-N]"; exit 2; }
+    local n=$((10#${BASH_REMATCH[2]})) cur
+    cur=$(now); cur=${cur%\%}
+    case ${BASH_REMATCH[1]} in +) n=$((cur + n)); ((n > 100)) && n=$((cur > 100 ? cur : 100)) ;; -) n=$((cur - n)) ;; esac
+    ((n < 0)) && n=0; ((n > 150)) && n=150
+    pactl set-sink-input-volume "$id" "$n%" || exit 1
+  fi
+  v=$(now); echo "Lautstärke: $v"
+  # Per Hotkey (kein Terminal): eine einzige Benachrichtigung, die sich jeweils aktualisiert.
+  if [ "${2:-}" = --notify ]; then
+    local f="${XDG_RUNTIME_DIR:-/tmp}/piano-volume.notify" old
+    old=$(cat "$f" 2>/dev/null)
+    notify-send -e -t 1500 -a Piano -h "int:value:${v%\%}" -p -r "${old:-0}" "Piano" "Lautstärke: $v" 9>&- >"$f" 2>/dev/null || true
+  fi
+}
+
+sound() {
+  local cur names i
+  cur=$(get sound salamander); mapfile -t names < <(installed | cut -d'|' -f1)
+  if [ -z "${1:-}" ]; then
+    installed | while IFS='|' read -r n t; do printf '%s %-12s %s\n' "$([ "$n" = "$cur" ] && echo '*' || echo ' ')" "$n" "$t"; done
+    return
+  fi
+  if [ "$1" = next ]; then
+    set -- "${names[0]}"
+    for i in "${!names[@]}"; do [ "${names[i]}" = "$cur" ] && set -- "${names[(i + 1) % ${#names[@]}]}"; done
+  fi
+  printf '%s\n' "${names[@]}" | grep -qxF -- "$1" || { say "Klang „$1“ gibt es nicht (Liste: piano sound)."; exit 1; }
+  put sound "$1"
+  if connected; then start; else say "Klang gespeichert, er gilt ab dem nächsten Einschalten."; fi
+}
+
+hall() {
+  if [ -n "${1:-}" ]; then
+    [[ $1 =~ ^[0-9]{1,3}$ ]] && ((10#$1 <= 100)) || { echo "Aufruf: piano hall [0-100]"; exit 2; }
+    put hall "$((10#$1))"; if running; then start; fi
+  fi
+  echo "Hall: $(get hall 10)"
+}
+
+# Für piano-window: alles auf einmal, leicht auszulesen.
+state() {
+  if running; then echo running=1; else echo running=0; fi
+  if connected; then echo connected=1; else echo connected=0; fi
+  echo "sound=$(get sound salamander)"
+  echo "hall=$(get hall 10)"
+  if running; then echo "volume=$(volume | tr -dc 0-9)"; fi
+  installed | sed 's/^/item=/'
+}
+
+# archive.org ist langsam; ein abgebrochener Download wird beim nächsten Aufruf fortgesetzt.
+download() {
+  local n t g md5 f dir zip want=${1:-} cache=${XDG_CACHE_HOME:-$HOME/.cache}/piano
+  mkdir -p "$PIANOS" "$cache"
+  while IFS='|' read -r n t g md5 f; do
+    dir=$PIANOS/$n
+    if [ -z "$md5" ] || [ -e "$dir" ]; then continue; fi
+    if [ -n "$want" ] && [ "$want" != "$n" ]; then continue; fi
+    zip=${n^}SalamanderGrandPianoV6.3_48khz24bit_flac.zip
+    echo "Lade $n …"
+    curl -fL --progress-bar -C - --retry 3 -o "$cache/$zip" "$ARCHIVE/$zip" </dev/null || { echo "Fehlgeschlagen: $n"; continue; }
+    if ! md5sum -c --quiet - <<<"$md5  $cache/$zip"; then echo "Prüfsumme falsch: $n"; rm -f "$cache/$zip"; continue; fi
+    rm -rf "$dir.neu"; mkdir "$dir.neu" && bsdtar -xf "$cache/$zip" -C "$dir.neu" && mv "$dir.neu" "$dir" && rm -f "$cache/$zip"
+  done <<<"$SOUNDS"
+  sound
+}
+
+watch() {
+  # pw-link -m listet erst alle vorhandenen Ports (+) und meldet danach neue (+) und entfernte (-).
+  # Zeilen mit * sind nur geänderte Verbindungen, z. B. nach „piano stop“: ignorieren.
+  while IFS= read -r line; do
+    midi_ports <<<"${line:1}" >/dev/null || continue
+    if [[ $line == -* ]]; then
+      if running && ! linked; then "$0" stop </dev/null; fi
+    elif [[ $line == +* ]] && ! { running && linked; }; then
+      "$0" start </dev/null || true
+    fi
+  done < <(exec pw-link -m -o)
+  exit 1   # PipeWire weg: systemd startet den Wächter neu
+}
+
+case "${1:-toggle}" in
+  watch) watch ;;
+  start) start ;;
+  stop) stop ;;
+  sound) sound "${2:-}" ;;
+  hall) hall "${2:-}" ;;
+  window) exec "$(dirname "$0")/piano-window" ;;
+  state) state ;;
+  download) download "${2:-}" ;;
+  volume) volume "${2:-}" "${3:-}" ;;
+  toggle) if running; then stop; else start; fi ;;
+  status) if running; then echo "läuft"; pw-link -l | grep -A2 -E '^(salamander|piano-output)'; echo "Klang: $(get sound salamander), $(hall)"; volume; else echo "aus"; fi ;;
+  *) sed -n "3,8s/^# //p" "$0"; exit 2 ;;
+esac

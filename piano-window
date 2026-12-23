@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Fenster für ~/.local/bin/piano: Ein/Aus, Lautstärke, Hall und Klang."""
+import os
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+PIANO = os.path.join(os.path.dirname(os.path.realpath(__file__)), "piano")
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Piano", default_width=460, default_height=620)
+        self.busy = False       # ein Befehl läuft gerade
+        self.queue = {}         # je Einstellung nur der neueste Wert
+        self.timers = {}
+        self.updating = False   # Anzeige wird aktualisiert, keine Befehle auslösen
+        self.rows = {}
+        self.items = []
+
+        self.toasts = Adw.ToastOverlay()
+        page = Adw.PreferencesPage()
+        self.toasts.set_child(page)
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+
+        main = Adw.PreferencesGroup()
+        page.add(main)
+        self.power = Adw.SwitchRow(title="Eingeschaltet")
+        self.power.connect("notify::active", self.on_power)
+        main.add(self.power)
+        self.volume = self.slider(main, "Lautstärke", "volume", 60)
+        self.hall = self.slider(main, "Hall", "hall", 400)
+
+        self.sounds = Adw.PreferencesGroup(title="Klang wählen")
+        page.add(self.sounds)
+
+        self.refresh()
+        GLib.timeout_add(1500, self.poll)
+
+    def slider(self, group, title, key, delay):
+        row = Adw.ActionRow(title=title)
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+        scale.set_size_request(230, -1)
+        scale.set_draw_value(True)
+        scale.set_value_pos(Gtk.PositionType.RIGHT)
+        scale.set_format_value_func(lambda _s, v: f"{v:.0f} %")
+        scale.set_valign(Gtk.Align.CENTER)
+        scale.connect("value-changed", self.on_slider, key, delay)
+        row.add_suffix(scale)
+        group.add(row)
+        return scale
+
+    # --- Eingaben ---
+    def on_power(self, row, _param):
+        if not self.updating:
+            self.send("power", "start" if row.get_active() else "stop")
+
+    def on_slider(self, scale, key, delay):
+        if self.updating:
+            return
+        if key in self.timers:
+            GLib.source_remove(self.timers.pop(key))
+
+        def fire():
+            self.timers.pop(key, None)
+            self.send(key, key, str(round(scale.get_value())))
+            return GLib.SOURCE_REMOVE
+
+        self.timers[key] = GLib.timeout_add(delay, fire)
+
+    def on_sound(self, button, name):
+        if not self.updating and button.get_active():
+            self.send("sound", "sound", name)
+
+    # --- Befehle nacheinander ausführen ---
+    def send(self, key, *args):
+        self.queue[key] = args
+        self.next()
+
+    def next(self):
+        if self.busy:
+            return
+        if not self.queue:
+            self.refresh()
+            return
+        args = self.queue.pop(next(iter(self.queue)))
+        self.run(args, self.done)
+
+    def done(self, ok, out):
+        if not ok:
+            self.toasts.add_toast(Adw.Toast(title=out.strip().splitlines()[-1] if out.strip() else "Das hat nicht geklappt."))
+        self.next()
+
+    def run(self, args, callback):
+        self.busy = True
+        env = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+        env.setenv("PIANO_QUIET", "1", True)
+        proc = env.spawnv([PIANO, *args])
+
+        def finished(p, result):
+            _ok, out, _err = p.communicate_utf8_finish(result)
+            self.busy = False
+            callback(p.get_successful(), out or "")
+
+        proc.communicate_utf8_async(None, None, finished)
+
+    # --- Anzeige ---
+    def poll(self):
+        self.refresh()
+        return GLib.SOURCE_CONTINUE
+
+    def refresh(self):
+        if not (self.busy or self.queue or self.timers):
+            self.run(["state"], self.show_state)
+
+    def show_state(self, ok, out):
+        if self.queue:
+            self.next()
+            return
+        if not ok or self.timers:
+            return
+        state, items = {}, []
+        for line in out.splitlines():
+            key, _, value = line.partition("=")
+            if key == "item":
+                items.append(tuple(value.split("|", 1)))
+            else:
+                state[key] = value
+        running, connected = state.get("running") == "1", state.get("connected") == "1"
+        self.updating = True
+        if items != self.items:
+            self.build_rows(items)
+        self.power.set_active(running)
+        self.power.set_sensitive(connected or running)
+        self.power.set_subtitle(
+            "Läuft" if running and connected else
+            "Aus" if connected else "Piano ist ausgeschaltet oder nicht per USB verbunden")
+        self.volume.set_sensitive(running)
+        if state.get("volume"):
+            self.volume.set_value(int(state["volume"]))
+        self.hall.set_value(int(state.get("hall") or 0))
+        if state.get("sound") in self.rows:
+            self.rows[state["sound"]].set_active(True)
+        self.updating = False
+
+    def build_rows(self, items):
+        for button in self.rows.values():
+            self.sounds.remove(button.row)
+        self.items, self.rows, first = items, {}, None
+        for name, title in items:
+            button = Gtk.CheckButton(valign=Gtk.Align.CENTER, group=first)
+            first = first or button
+            button.connect("toggled", self.on_sound, name)
+            button.row = Adw.ActionRow(title=GLib.markup_escape_text(title), activatable_widget=button)
+            button.row.add_prefix(button)
+            self.sounds.add(button.row)
+            self.rows[name] = button
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.piano.Window")
+
+    def do_activate(self):
+        (self.get_active_window() or Window(self)).present()
+
+
+sys.exit(App().run(sys.argv))
